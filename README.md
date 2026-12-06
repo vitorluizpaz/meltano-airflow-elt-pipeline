@@ -1,128 +1,170 @@
-# Indicium Data Engineering Challenge
+# Meltano & Airflow ELT Pipeline
 
-This project uses several tools to orchestrate a data pipeline with Meltano and Apache Airflow.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Containerized ELT data pipeline built with **Meltano**, **Apache Airflow**, and **PostgreSQL**. It extracts transactional data from both a source PostgreSQL database (Northwind schema) and local CSV files into date-partitioned staging files, then loads the consolidated dataset into an analytical target PostgreSQL database.
+
+**Stack:** Python, Meltano (`tap-postgres`, `tap-csv`, `target-csv`, `target-postgres`), Apache Airflow, PostgreSQL 15, Docker Compose.
+
+---
+
+## Architecture
+
+```text
+  ┌──────────────────────────┐        ┌──────────────────────────┐
+  │  postgres_source (:5433) │        │  data/order_details.csv  │
+  │  (Northwind DB, 11 tbls) │        └────────────┬─────────────┘
+  └────────────┬─────────────┘                     │
+               │ tap-postgres-*                    │ tap-csv
+               ▼                                   ▼
+  ┌──────────────────────────┐        ┌──────────────────────────┐
+  │    target-db-csv         │        │       target-csv         │
+  │ data/postgres/<table>/   │        │ data/csv/$EXECUTION_DATE │
+  │   $EXECUTION_DATE/*.csv  │        └────────────┬─────────────┘
+  └────────────┬─────────────┘                     │
+               └──────────────┬────────────────────┘
+                              │  Step 2: tap-csv2 → target-postgres
+                              ▼
+               ┌──────────────────────────────┐
+               │   postgres_target (:5434)    │
+               │   targetdb (consolidated)    │
+               └──────────────┬───────────────┘
+                              │  Analytical SQL join export
+                              ▼
+               ┌──────────────────────────────┐
+               │  data/final/final_file.csv   │
+               └──────────────────────────────┘
+```
+
+### Orchestration DAGs
+
+| DAG ID | Purpose | Tasks |
+| --- | --- | --- |
+| `pipeline_step1` | Extract CSV + 11 Northwind PostgreSQL tables into date-partitioned CSVs | `tap-csv_target-csv` → 11× `tap_postgres_target_db_csv_<table>` |
+| `pipeline_step2` | Load all date-partitioned CSVs from Step 1 into `targetdb` | `tap-csv2_target-postgres` |
+| `pipeline_full` | End-to-end daily ELT pipeline combining Step 1 and Step 2 | Step 1 → Step 2 |
+
+> **Design note:** The Northwind dump defines 13 tables, two of which (`customer_customer_demo` and `customer_demographics`) are empty. Because `tap-postgres` errors when selecting empty tables, the DAGs intentionally extract the 11 populated tables while keeping all 13 extractors declared in `files/meltano.yml`.
+
+---
 
 ## Project structure
-1. **Prerequisites**  
-   After installing Python, all tools can be installed in any order except Meltano and pipx; pipx must **necessarily** be installed when Meltano is installed. Installing Meltano without pipx can cause conflicts.
-   - [Git](https://git-scm.com/downloads)
-   - [Python 3.12.0](https://www.python.org/downloads/release/python-3120/)  
-   - [Docker](https://www.docker.com/)  
-   - [Pipx](https://pipx.pypa.io/stable/installation/)  
-   - [Meltano](https://docs.meltano.com/guide/installation-guide)  
-   - [Airflow (pip install apache-airflow)](https://airflow.apache.org/docs/apache-airflow/stable/installation/index.html)
 
+```text
+.
+├── data/
+│   ├── order_details.csv              # Source CSV dataset
+│   └── final/                         # Destination for exported SQL query output
+├── files/
+│   ├── meltano.yml                    # Meltano extractors, loaders, and Airflow config
+│   └── northwind.sql                  # Northwind PostgreSQL schema & seed data
+├── meltano/
+│   └── orchestrate/dags/
+│       ├── .airflowignore
+│       ├── elt_tasks.py               # Shared task builders & Meltano directory resolution
+│       ├── pipeline_step1.py          # Step 1 extraction DAG
+│       ├── pipeline_step2.py          # Step 2 loading DAG
+│       └── pipeline_full.py           # Full ELT DAG
+├── docker-compose.yml                 # Source & target PostgreSQL 15 services + healthchecks
+├── LICENSE
+└── README.md
+```
 
-2. **Files needed to run the project**  
-   To get started, clone the repository:
-   ```bash
-   git clone https://github.com/vitorluizpaz/indicium-data-pipeline.git
-   ```
-3. **Container management with Docker**  
-   A `docker-compose` file is provided to manage the `postgres-source` and `postgres-target` containers, both running PostgreSQL database services. From the project root, run:
-   ```bash
-   docker-compose up -d
-   ```
+---
 
-   Now load `postgres-source` with the provided `northwind.sql` file:
-   ```bash
-   docker cp "./files/northwind.sql" postgres_source:/var/lib/northwind.sql
-   ```  
-   ```bash
-   docker exec -it postgres_source psql -U source_user -d northwind -f /var/lib/northwind.sql
-   ```
+## Prerequisites
 
-4. **Install Meltano**  
-   From inside the meltano directory, run:
-   ```bash
-   meltano init .
-   ```
-   
-5. **Create extractors and loaders**  
-   - The meltano directory contains a `meltano.yml` file with all the plugins used in the project.
-   - **Replace** your `meltano.yml` with the `meltano.yml` file in the `files` directory.  
+- [Git](https://git-scm.com/downloads)
+- [Docker & Docker Compose](https://www.docker.com/)
+- [Python 3.12](https://www.python.org/downloads/)
+- [pipx](https://pipx.pypa.io/stable/installation/) (recommended for installing Meltano in an isolated environment)
+- [Meltano](https://docs.meltano.com/guide/installation-guide) (`pipx install meltano`)
+- [Apache Airflow](https://airflow.apache.org/docs/apache-airflow/stable/installation/index.html) (`2.10.1` pinned in `files/meltano.yml`)
 
-      **WARNING**: To create the extractors and loaders, we used the templates from the [official Meltano Labs documentation](https://github.com/meltanolabs).  
-   - **Extractors**:
-      - We created an extractor for the provided CSV file (`tap-csv`).
-      - We created extractors for each database table (`tap-postgres` and `tap-postgres-{table}` extractors). **Exception**: empty tables, which cause errors when used with `tap-postgres`.  
-         **Note**: A separate extractor per table is needed because `tap-postgres` extracts **all tables** by default. To avoid this, we created specific extractors for each table using the `select` parameter (part of step 1 of the challenge).
-      
-   - **Loaders**:
-      - We created a loader for the provided CSV file (`target-csv`).
-      - We created a single loader for the provided tables (`target-db-csv`). The separation was necessary due to the different directory patterns in the files.
-      - Now, with the files in CSV format, we created a new extractor (`tap-csv2`) to pass the tables and the CSV file located on the local system (part of step 2 of the challenge).
-      - To load the extracted data, we created `target-postgres` (part of step 2).  
+---
 
-6. **Configure the Airflow database**  
-   Next, initialize Airflow's database with the command:
-   ```bash
-   airflow db init
-   ```
+## Quick start
 
-7. **Configure Meltano with Airflow**  
-   The `meltano.yml` file was edited to add Airflow as an orchestrator plugin.  
-   Then run the following commands (the terminal must be inside the meltano directory):  
-   - Update dependencies
-   ```bash
-   meltano lock --update --all
-   ```
-   - Install the plugins
-   ```bash
-   meltano install
-   ```
+### 1. Clone the repository
 
-8. **Configure the DAGs**  
-   We will configure Airflow to read the DAGs.  
-   From the terminal, go to the dags directory inside `indicium-data-pipeline/meltano/orchestrate/dags` and get the absolute path using `pwd`.
-   In the `airflow.cfg` file (usually in `~/airflow`), change the `dags_folder` line to:
-   ```
-   dags_folder = {ABSOLUTE_PATH_TO_DAGS}
-   ```
+```bash
+git clone https://github.com/vitorluizpaz/meltano-airflow-elt-pipeline.git
+cd meltano-airflow-elt-pipeline
+```
 
-9. **Run the DAGs**  
-   **To run Airflow and execute the DAGs that depend on Meltano, the terminal must be inside the meltano directory in the project.**  
-   Now run Airflow with:
-   ```
-   airflow standalone
-   ```
-  
-   After Airflow starts, trigger the DAGs with the commands below (they run with the current date). If you want to pass another date or a past date, use the command in section 11:
-   ```bash
-   airflow dags unpause {dag_id}
-   ```
-   After testing, pause them so they do not keep running:
-   ```bash
-   airflow dags pause {dag_id}
-   ```
+### 2. Start PostgreSQL containers
 
-10. **Test the pipeline steps**  
-   - First, run **pipeline_step1** to verify the first step.
-   - Then run **pipeline_step2** to verify the second step.
-   - If the DAGs succeeded, the `csv` and `postgres` directories should appear under **indicium-data-pipeline/data**, and a success report for each DAG should appear in the terminal.
+`docker-compose.yml` starts two PostgreSQL 15 containers on a shared `data-net` bridge network:
+- `postgres_source` on port `5433` (`northwind`, user `source_user`) — automatically seeded on first startup from `files/northwind.sql`
+- `postgres_target` on port `5434` (`targetdb`, user `target_user`)
 
-11. **Run the complete pipeline**  
-    Now you can trigger the `pipeline_full` DAG to run the complete pipeline. I suggest testing with a past date and other dates so the DAGs do not reuse files generated by steps 1 and 2:  
+```bash
+docker compose up -d
+docker compose ps
+```
 
-      ```bash
-      airflow dags trigger {dag_id} -e {EXECUTION_DATE}
-      ```
+Wait until both services report `healthy`.
 
-12. **Export the query**  
-    After running the pipeline, run a SQL query to verify it works:
-    ```bash
-    docker exec -it postgres_target bash
-    ```
+> **Note:** If you already created `pg_source_data` previously without the seed script, load it manually:
+> ```bash
+> docker cp ./files/northwind.sql postgres_source:/tmp/northwind.sql
+> docker exec -it postgres_source psql -U source_user -d northwind -f /tmp/northwind.sql
+> ```
 
-    ```bash
-    psql -U target_user -d targetdb -c "COPY (SELECT o.order_id, od.product_id, od.unit_price, od.quantity, od.discount FROM orders o JOIN order_details od ON o.order_id = od.order_id) TO '/var/lib/postgresql/data/final_file.csv' WITH CSV HEADER"
-    ```
+### 3. Initialize Meltano and install plugins
 
-    Finally, exit the container and copy the generated file to the local system (use `pwd` inside `indicium-data-pipeline/data/final` to get the **absolute path**):
-    ```bash
-    docker cp postgres_target:/var/lib/postgresql/data/final_file.csv {ABSOLUTE_PATH}  
-    ```  
-      **The CSV file showing orders and their details is generated inside the final directory.**
+```bash
+cd meltano
+meltano init . --no_usage_stats
+cp ../files/meltano.yml ./meltano.yml
+meltano lock --update --all
+meltano install
+```
+
+### 4. Configure and start Apache Airflow
+
+Initialize Airflow's metadata database (if not already initialized) and point `dags_folder` in `~/airflow/airflow.cfg` to the absolute path of `meltano/orchestrate/dags`:
+
+```bash
+airflow db migrate
+sed -i.bak "s|^dags_folder = .*|dags_folder = $(pwd)/orchestrate/dags|" ~/airflow/airflow.cfg
+airflow standalone
+```
+
+### 5. Trigger the pipeline
+
+In a second terminal:
+
+```bash
+# Run step by step
+airflow dags unpause pipeline_step1
+airflow dags unpause pipeline_step2
+
+# Or run the full ELT pipeline for a specific execution date (backfill)
+airflow dags trigger pipeline_full -e 2024-01-15
+```
+
+After testing, pause the DAGs to stop scheduled runs:
+
+```bash
+airflow dags pause pipeline_full
+```
+
+---
+
+## Verify results & export analytical query
+
+Once `pipeline_full` (or `pipeline_step1` followed by `pipeline_step2`) finishes, `data/csv/<date>/` and `data/postgres/<table>/<date>/` will contain the staged CSVs, and `targetdb` will hold the loaded tables.
+
+Export the joined `orders` and `order_details` dataset directly from `postgres_target`:
+
+```bash
+docker exec postgres_target psql -U target_user -d targetdb -c \
+  "\copy (SELECT o.order_id, od.product_id, od.unit_price, od.quantity, od.discount FROM orders o JOIN order_details od ON o.order_id = od.order_id) TO STDOUT WITH CSV HEADER" \
+  > data/final/final_file.csv
+```
+
+---
 
 ## License
 

@@ -1,5 +1,4 @@
 services:
-
   postgres_source:
     image: postgres:15
     container_name: postgres_source
@@ -11,6 +10,12 @@ services:
       - "5433:5432"
     volumes:
       - pg_source_data:/var/lib/postgresql/data
+      - ./files/northwind.sql:/docker-entrypoint-initdb.d/01-northwind.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U source_user -d northwind"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     networks:
       - data-net
 
@@ -25,6 +30,11 @@ services:
       - "5434:5432"
     volumes:
       - pg_target_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U target_user -d targetdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     networks:
       - data-net
 
